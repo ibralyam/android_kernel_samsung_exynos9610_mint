@@ -1,0 +1,104 @@
+name: A50 Linux Kernel (Waydroid-ready)
+
+# Taruh file ini di fork Mint: .github/workflows/a50-linux-kernel.yml
+# Jalankan manual: tab Actions > "A50 Linux Kernel" > Run workflow.
+
+on:
+  push:
+    branches: [a50-linux]
+  workflow_dispatch:
+    inputs:
+      permissive:
+        description: "SELinux permissive (-p)"
+        type: boolean
+        default: true
+      panic_on_oops:
+        description: "PANIC_ON_OOPS (debug, reboot cepat)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive   # KernelSU wajib ada, Kconfig-nya dibaca
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bzip2 lib32stdc++6 libc6-dev-i386 libncurses5 \
+            jq cpio bc bison flex libssl-dev libelf-dev git
+
+      - name: Write config delta
+        run: |
+          cat > kernel/configs/mint_a50-linux.config <<'CFG'
+          # --- A50 Linux / Waydroid delta ---
+          CONFIG_USER_NS=y
+          CONFIG_SYSVIPC=y
+          CONFIG_CGROUP_PIDS=y
+          CONFIG_CGROUP_DEVICE=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_VETH=y
+          CONFIG_BRIDGE=y
+          CONFIG_PSI=y
+          CONFIG_VT=y
+          CONFIG_VT_CONSOLE=y
+          CONFIG_FRAMEBUFFER_CONSOLE=y
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_NETFILTER_XT_MATCH_MULTIPORT=y
+          CONFIG_NETFILTER_XT_MATCH_CGROUP=y
+          CONFIG_NETFILTER_XT_TARGET_CHECKSUM=y
+          CONFIG_IP_NF_TARGET_MASQUERADE=y
+          # CONFIG_ANDROID_PARANOID_NETWORK is not set
+          CFG
+          # buang indentasi YAML
+          sed -i 's/^ *//' kernel/configs/mint_a50-linux.config
+          if [ "${{ inputs.panic_on_oops }}" = "true" ]; then
+            echo "CONFIG_PANIC_ON_OOPS=y" >> kernel/configs/mint_a50-linux.config
+          fi
+          # build.sh memuat mint_variant_aosp.config; tambahkan delta ke sana
+          cat kernel/configs/mint_a50-linux.config >> kernel/configs/mint_variant_aosp.config
+
+      - name: Build kernel
+        run: |
+          set -eo pipefail
+          FLAGS=""
+          [ "${{ inputs.permissive }}" != "false" ] && FLAGS="-p"
+          ./build.sh --automated --device a50 --variant aosp --android 11 $FLAGS
+
+      - name: Verify final config
+        run: |
+          set -e
+          test -f .config || { echo ".config tidak ada"; exit 1; }
+          for o in USER_NS SYSVIPC CGROUP_PIDS CGROUP_DEVICE OVERLAY_FS VETH BRIDGE PSI VT FRAMEBUFFER_CONSOLE; do
+            grep -q "^CONFIG_$o=y" .config || { echo "GAGAL: CONFIG_$o tidak aktif"; exit 1; }
+          done
+          grep -q "^# CONFIG_ANDROID_PARANOID_NETWORK is not set" .config \
+            || { echo "GAGAL: PARANOID_NETWORK masih aktif"; exit 1; }
+          grep -q '^CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' .config \
+            || { echo "GAGAL: binder devices berubah"; exit 1; }
+          echo "Config OK"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          IMG=$(find arch/arm64/boot out -name Image -type f 2>/dev/null | head -1 || true)
+          [ -n "$IMG" ] && cp "$IMG" dist/Image
+          cp .config dist/config-a50-linux.txt
+          cp out/boot.img dist/boot-android.img 2>/dev/null || true
+          find out -iname '*.zip' -exec cp {} dist/ \; 2>/dev/null || true
+          strings dist/Image 2>/dev/null | grep -m1 "Linux version" > dist/version.txt || true
+          ( cd dist && sha256sum * > SHA256SUMS )
+          ls -la dist
+          test -f dist/Image || { echo "Image tidak ditemukan"; exit 1; }
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: a50-linux-kernel-${{ github.run_number }}
+          path: dist/
+          if-no-files-found: error
